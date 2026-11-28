@@ -301,10 +301,17 @@ scp config-*.json.bak root@<router>:/etc/xray/
 
 Для способов 2 и 3 панель ищет в `outbounds` узел с `protocol: "vless"` и тегом
 `proxy` (или `exit-hop`); если таких нет — берёт первый vless-outbound.
-Поддерживается и файл, состоящий из одного outbound-объекта. Извлекаются:
-`address`/`port`, `users[0].id`, `flow`, `network`, `security` и
-`realitySettings` (`serverName`, `fingerprint`, `publicKey`, `shortId`) — те же
-поля, что и из `vless://`-строки.
+Поддерживается и файл, состоящий из одного outbound-объекта. Найденный outbound
+берётся **целиком** — со всеми `streamSettings` (`grpcSettings`, `tlsSettings`,
+`realitySettings` и т. д.) — и получает тег `entry-hop`, так что хоп не обязан
+быть на Reality+TCP (например, gRPC+tls). Из `vless://`-строки (способ 1)
+outbound, наоборот, собирается панелью под Reality+TCP из параметров ссылки.
+
+Если в шаблоне уже был entry-hop, его IP (`"<IP>/32"`) в правилах маршрутизации
+заменяется на IP нового.
+
+Прежде панель пересобирала outbound только под Reality+TCP; для хопа на другом
+транспорте конфиг проходил `xray -test`, но хоп не работал (исправлено 28.11.2026).
 
 ### Структура шаблона
 

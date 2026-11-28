@@ -103,6 +103,7 @@ local function ep_from_outbound(ob)
     local u  = (v.users and v.users[1]) or {}
     local ss = ob.streamSettings or {}
     local rs = ss.realitySettings or {}
+    local ts = ss.tlsSettings or {}
     return {
         uuid     = u.id,
         host     = v.address,
@@ -110,8 +111,8 @@ local function ep_from_outbound(ob)
         flow     = u.flow or 'xtls-rprx-vision',
         network  = ss.network or 'tcp',
         security = ss.security or 'reality',
-        sni      = rs.serverName  or '',
-        fp       = rs.fingerprint or 'chrome',
+        sni      = rs.serverName  or ts.serverName  or '',
+        fp       = rs.fingerprint or ts.fingerprint or 'chrome',
         pbk      = rs.publicKey   or '',
         sid      = rs.shortId     or '',
     }
@@ -143,6 +144,7 @@ local function parse_creds_from_json(content)
     local ep = ep_from_outbound(chosen)
     if not ep.uuid then error('В кредах нет UUID (users[1].id)', 0) end
     if not ep.host or not ep.port then error('В кредах нет address/port', 0) end
+    ep.raw = chosen          -- исходный outbound целиком: apply() берёт его как есть (2026-11-28)
     return ep
 end
 
@@ -888,25 +890,42 @@ end
 local function apply(template_name, ep)
     local cfg = read_json(CONFIG_DIR .. '/config-' .. template_name .. '.json.bak')
 
-    local entry_ob = {
-        tag      = 'entry-hop',
-        protocol = 'vless',
-        settings = { vnext = {{
-            address = ep.host,
-            port    = ep.port,
-            users   = {{ id = ep.uuid, flow = ep.flow, encryption = 'none' }}
-        }}},
-        streamSettings = {
-            network  = ep.network,
-            security = ep.security,
-            realitySettings = {
-                serverName  = ep.sni,
-                fingerprint = ep.fp,
-                publicKey   = ep.pbk,
-                shortId     = ep.sid,
+    -- IP прежнего entry-hop в шаблоне (для анти-петлевого правила direct)
+    local old_host
+    for _, ob in ipairs(cfg.outbounds) do
+        if ob.tag == 'entry-hop' and ob.settings and ob.settings.vnext and ob.settings.vnext[1] then
+            old_host = ob.settings.vnext[1].address
+        end
+    end
+
+    local entry_ob
+    if ep.raw then
+        -- Креды из JSON (файл или текст): outbound берётся целиком, со всеми его настройками транспорта.
+        -- Пересборка только под Reality+TCP теряла параметры gRPC/TLS/xHTTP — конфиг проходил xray -test,
+        -- но хоп не работал (2026-11-28, config-SW1: gRPC+tls).
+        entry_ob = ep.raw
+        entry_ob.tag = 'entry-hop'
+    else
+        entry_ob = {
+            tag      = 'entry-hop',
+            protocol = 'vless',
+            settings = { vnext = {{
+                address = ep.host,
+                port    = ep.port,
+                users   = {{ id = ep.uuid, flow = ep.flow, encryption = 'none' }}
+            }}},
+            streamSettings = {
+                network  = ep.network,
+                security = ep.security,
+                realitySettings = {
+                    serverName  = ep.sni,
+                    fingerprint = ep.fp,
+                    publicKey   = ep.pbk,
+                    shortId     = ep.sid,
+                }
             }
         }
-    }
+    end
 
     local found = false
     for i, ob in ipairs(cfg.outbounds) do
@@ -915,6 +934,17 @@ local function apply(template_name, ep)
         end
     end
     if not found then cfg.outbounds[#cfg.outbounds + 1] = entry_ob end
+
+    -- анти-петля: в правилах маршрутизации заменить IP прежнего entry-hop на IP нового
+    if old_host and old_host ~= ep.host then
+        for _, r in ipairs((cfg.routing and cfg.routing.rules) or {}) do
+            if type(r.ip) == 'table' then
+                for i, v in ipairs(r.ip) do
+                    if v == old_host .. '/32' then r.ip[i] = ep.host .. '/32' end
+                end
+            end
+        end
+    end
 
     for _, ob in ipairs(cfg.outbounds) do
         if ob.tag == 'proxy' or ob.tag == 'exit-hop' then
